@@ -155,6 +155,29 @@ def test_calculator_retries_servercall_retrylater(monkeypatch):
     assert len(calls) == 2
 
 
+def test_calculator_falls_back_to_active_excel_on_server_exec_failure():
+    class FakeComError(Exception):
+        pass
+
+    active_excel = object()
+
+    class FakeClient:
+        def DispatchEx(self, _prog_id):
+            raise FakeComError(
+                ExcelCalculator.CO_E_SERVER_EXEC_FAILURE,
+                "Server execution failed",
+                None,
+                None,
+            )
+
+        def GetActiveObject(self, _prog_id):
+            return active_excel
+
+    excel, owns = ExcelCalculator._acquire_excel_application(FakeClient(), FakeComError)
+    assert excel is active_excel
+    assert owns is False
+
+
 def test_google_sheets_retries_503_and_connection_error_but_not_ssl(monkeypatch):
     import httplib2
     from googleapiclient.errors import HttpError

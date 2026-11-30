@@ -12,10 +12,12 @@ class ExcelCalculator:
     COM_RETRY_DELAY_SECONDS = 0.25
     COM_MAX_RETRY_DELAY_SECONDS = 1.0
     INSTANCE_RETRY_ATTEMPTS = 3
+    SERVER_EXEC_RETRY_ATTEMPTS = 2
     CALC_WAIT_TIMEOUT_SECONDS = 120.0
 
     RPC_E_CALL_REJECTED = -2147418111
     RPC_E_SERVERCALL_RETRYLATER = -2147417846
+    CO_E_SERVER_EXEC_FAILURE = -2146959355
     COM_RETRYABLE_ERRORS = {RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER}
     COM_DISCONNECTED_ERRORS = {-2147417848, -2147023174}
 
@@ -37,6 +39,34 @@ class ExcelCalculator:
                 time.sleep(delay)
 
     @classmethod
+    def _acquire_excel_application(cls, win32com_client, com_error_type):
+        """Return (excel_app, owns_instance).
+
+        Prefers an isolated DispatchEx instance. If Windows rejects spawning a new
+        COM server with CO_E_SERVER_EXEC_FAILURE (common when Excel is already open,
+        elevated differently, or busy with add-ins), falls back to attaching to an
+        already-running Excel instance without hiding or quitting the user's session.
+        """
+        try:
+            excel = cls._retry_excel_call(
+                lambda: win32com_client.DispatchEx("Excel.Application"),
+                com_error_type,
+            )
+            return excel, True
+        except com_error_type as exc:
+            code = exc.args[0] if exc.args else None
+            if code != cls.CO_E_SERVER_EXEC_FAILURE:
+                raise
+            try:
+                excel = cls._retry_excel_call(
+                    lambda: win32com_client.GetActiveObject("Excel.Application"),
+                    com_error_type,
+                )
+                return excel, False
+            except Exception:
+                raise exc
+
+    @classmethod
     def _recalculate_once(cls, abs_path: str) -> None:
         import pythoncom
         import pywintypes
@@ -45,22 +75,34 @@ class ExcelCalculator:
         com_error_type = pywintypes.com_error
         pythoncom.CoInitialize()
         excel = None
+        owns_excel = True
+        saved_attrs = {}
         wb = None
         try:
-            excel = cls._retry_excel_call(
-                lambda: win32com.client.DispatchEx("Excel.Application"),
-                com_error_type,
+            excel, owns_excel = cls._acquire_excel_application(
+                win32com.client, com_error_type
             )
-            cls._retry_excel_call(lambda: setattr(excel, "Visible", False), com_error_type)
-            cls._retry_excel_call(lambda: setattr(excel, "DisplayAlerts", False), com_error_type)
-            cls._retry_excel_call(lambda: setattr(excel, "ScreenUpdating", False), com_error_type)
+            if owns_excel:
+                cls._retry_excel_call(
+                    lambda: setattr(excel, "Visible", False), com_error_type
+                )
             # Prevent hidden modal prompts (macros, link updates, workbook events, overwrite alerts)
-            for attr, val in (
+            desired_attrs = (
+                ("DisplayAlerts", False),
+                ("ScreenUpdating", False),
                 ("AskToUpdateLinks", False),
                 ("EnableEvents", False),
                 ("AlertBeforeOverwriting", False),
                 ("AutomationSecurity", 3),  # msoAutomationSecurityForceDisable
-            ):
+            )
+            for attr, val in desired_attrs:
+                if not owns_excel:
+                    try:
+                        saved_attrs[attr] = cls._retry_excel_call(
+                            lambda a=attr: getattr(excel, a), com_error_type
+                        )
+                    except Exception:
+                        pass
                 try:
                     cls._retry_excel_call(
                         lambda a=attr, v=val: setattr(excel, a, v), com_error_type
@@ -105,10 +147,20 @@ class ExcelCalculator:
                     pass
                 wb = None
             if excel is not None:
-                try:
-                    cls._retry_excel_call(lambda: excel.Quit(), com_error_type)
-                except Exception:
-                    pass
+                if owns_excel:
+                    try:
+                        cls._retry_excel_call(lambda: excel.Quit(), com_error_type)
+                    except Exception:
+                        pass
+                else:
+                    for attr, original_val in saved_attrs.items():
+                        try:
+                            cls._retry_excel_call(
+                                lambda a=attr, v=original_val: setattr(excel, a, v),
+                                com_error_type,
+                            )
+                        except Exception:
+                            pass
                 excel = None
             gc.collect()
             pythoncom.CoUninitialize()
@@ -130,6 +182,17 @@ class ExcelCalculator:
             except pywintypes.com_error as exc:
                 code = exc.args[0] if exc.args else None
                 last_error = exc
+                if code == cls.CO_E_SERVER_EXEC_FAILURE:
+                    if instance_attempt < cls.SERVER_EXEC_RETRY_ATTEMPTS:
+                        time.sleep(3.0)
+                        continue
+                    raise RuntimeError(
+                        f"Excel COM recalculation failed: {exc}. "
+                        "Windows could not start Microsoft Excel (CO_E_SERVER_EXEC_FAILURE). "
+                        "Open Microsoft Excel manually once to clear any sign-in, activation, "
+                        "or recovery popup, close any stuck EXCEL.EXE processes in Task Manager, "
+                        "ensure Excel is not running as Administrator, or run Microsoft Office Quick Repair."
+                    ) from exc
                 is_recoverable = (
                     code in cls.COM_RETRYABLE_ERRORS
                     or code in cls.COM_DISCONNECTED_ERRORS
