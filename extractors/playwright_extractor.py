@@ -588,57 +588,74 @@ class PlaywrightExtractor(BaseExtractor):
         )
 
     @staticmethod
-    def _navigate_calendar_to(page: Any, target_date: date) -> None:
+    def _read_settled_calendar_header(
+        page: Any, buttons: Any, timeout_ms: int = 3000
+    ) -> tuple[int, int, int, int, list[str]]:
+        """Wait for Quasar's month/year transition to settle and return header indices/values."""
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        last_button_texts: list[str] = []
+
+        while True:
+            button_texts = [" ".join(text.split()) for text in buttons.all_inner_texts()]
+            last_button_texts = button_texts
+            month_matches = [
+                (index, month)
+                for index, text in enumerate(button_texts)
+                for month in range(1, 13)
+                if text.casefold() == calendar.month_name[month].casefold()
+            ]
+            year_matches = [
+                (index, int(text))
+                for index, text in enumerate(button_texts)
+                if re.fullmatch(r"\d{4}", text)
+            ]
+            if (
+                len(month_matches) == 1
+                and len(year_matches) == 1
+                and len(button_texts) >= 6
+            ):
+                month_index, current_month = month_matches[0]
+                year_index, current_year = year_matches[0]
+                if (
+                    1 <= month_index < len(button_texts) - 1
+                    and 1 <= year_index < len(button_texts) - 1
+                ):
+                    return (
+                        month_index,
+                        current_month,
+                        year_index,
+                        current_year,
+                        button_texts,
+                    )
+            if time.monotonic() >= deadline:
+                raise PlaywrightExtractionError(
+                    "Could not read settled calendar month/year navigation. "
+                    f"Navigation buttons: {last_button_texts!r}. "
+                    f"{PlaywrightExtractor._date_picker_diagnostics(page)}"
+                )
+            page.wait_for_timeout(50)
+
+    @classmethod
+    def _navigate_calendar_to(cls, page: Any, target_date: date) -> None:
         """Navigate the visible Quasar calendar to the target month."""
         calendar_widget = page.locator(".q-date:visible").last
         calendar_widget.wait_for(state="visible", timeout=10000)
         navigation = calendar_widget.locator(".q-date__navigation")
         buttons = navigation.locator("button")
-        button_texts = [" ".join(text.split()) for text in buttons.all_inner_texts()]
-        month_index = next(
-            (
-                index
-                for index, text in enumerate(button_texts)
-                if any(
-                    text.casefold() == month_name.casefold()
-                    for month_name in calendar.month_name[1:]
-                )
-            ),
-            None,
-        )
-        year_index = next(
-            (index for index, text in enumerate(button_texts) if re.fullmatch(r"\d{4}", text)),
-            None,
-        )
-        if month_index is None or year_index is None or len(button_texts) < 6:
-            raise PlaywrightExtractionError(
-                "Could not identify the calendar month/year navigation. "
-                f"Navigation buttons: {button_texts!r}. "
-                f"{PlaywrightExtractor._date_picker_diagnostics(page)}"
-            )
 
-        for _ in range(24):
-            button_texts = [" ".join(text.split()) for text in buttons.all_inner_texts()]
-            current_month = next(
-                (
-                    month
-                    for month in range(1, 13)
-                    if button_texts[month_index].casefold()
-                    == calendar.month_name[month].casefold()
-                ),
-                None,
+        for _ in range(36):
+            month_index, current_month, year_index, current_year, _ = (
+                cls._read_settled_calendar_header(page, buttons)
             )
-            current_year = int(button_texts[year_index]) if button_texts[year_index].isdigit() else None
-            if current_month is None or current_year is None:
-                raise PlaywrightExtractionError(
-                    f"Could not read calendar month/year from {button_texts!r}."
-                )
             current_month_number = current_year * 12 + current_month - 1
             target_month_number = target_date.year * 12 + target_date.month - 1
             difference = target_month_number - current_month_number
             if difference == 0:
                 break
-            arrow_index = month_index + 1 if difference > 0 else month_index - 1
+            if abs(difference) >= 12:
+                arrow_index = year_index + 1 if difference > 0 else year_index - 1
+            else:
+                arrow_index = month_index + 1 if difference > 0 else month_index - 1
             buttons.nth(arrow_index).click()
             page.wait_for_timeout(50)
         else:
@@ -647,27 +664,35 @@ class PlaywrightExtractor(BaseExtractor):
             )
 
     @staticmethod
-    def _click_calendar_day(page: Any, target_date: date) -> None:
+    def _click_calendar_day(page: Any, target_date: date, timeout_ms: int = 3000) -> None:
         """Click the target date in the currently displayed Quasar calendar month."""
         calendar_widget = page.locator(".q-date:visible").last
         calendar_widget.wait_for(state="visible", timeout=5000)
         day_cells = calendar_widget.locator(".q-date__calendar-item")
-        matching_indices = day_cells.evaluate_all(
-            "(cells, day) => cells.map((cell, index) => ({cell, index}))"
-            ".filter(({cell}) => {"
-            "const button = cell.querySelector('button');"
-            "const text = (button || cell).innerText.trim();"
-            "const classes = String(cell.className || '');"
-            "return text === String(day) && !classes.includes('--out');"
-            "}).map(({index}) => index)",
-            target_date.day,
-        )
-        if len(matching_indices) != 1:
-            raise PlaywrightExtractionError(
-                f"Calendar did not expose one selectable day {target_date.day} "
-                f"for {target_date:%B %Y}; matching cells: {matching_indices!r}. "
-                f"{PlaywrightExtractor._date_picker_diagnostics(page)}"
+
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        matching_indices: list[int] = []
+        while True:
+            matching_indices = day_cells.evaluate_all(
+                "(cells, day) => cells.map((cell, index) => ({cell, index}))"
+                ".filter(({cell}) => {"
+                "const button = cell.querySelector('button');"
+                "const text = (button || cell).innerText.trim();"
+                "const classes = String(cell.className || '');"
+                "return text === String(day) && !classes.includes('--out');"
+                "}).map(({index}) => index)",
+                target_date.day,
             )
+            if len(matching_indices) == 1:
+                break
+            if time.monotonic() >= deadline:
+                raise PlaywrightExtractionError(
+                    f"Calendar did not expose one selectable day {target_date.day} "
+                    f"for {target_date:%B %Y}; matching cells: {matching_indices!r}. "
+                    f"{PlaywrightExtractor._date_picker_diagnostics(page)}"
+                )
+            page.wait_for_timeout(50)
+
         cell = day_cells.nth(matching_indices[0])
         day_button = cell.locator("button")
         if day_button.count():

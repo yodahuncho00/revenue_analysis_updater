@@ -649,3 +649,74 @@ def test_provider_table_scroll_waits_for_lazy_rows():
             assert page.locator("tbody tr").count() == 6
         finally:
             browser.close()
+
+
+def test_navigate_calendar_waits_for_quasar_month_transition_to_settle():
+    states = [
+        ["chevron_left", "December", "chevron_right", "chevron_left", "2026", "chevron_right"],
+        # Mid-transition: both outgoing December and incoming November are in the DOM
+        [
+            "chevron_left",
+            "December",
+            "November",
+            "chevron_right",
+            "chevron_left",
+            "2026",
+            "chevron_right",
+        ],
+        ["chevron_left", "November", "chevron_right", "chevron_left", "2026", "chevron_right"],
+    ]
+    state_index = {"value": 0}
+    clicked_indices = []
+
+    class ButtonLocator:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def click(self):
+            clicked_indices.append(self.idx)
+            state_index["value"] = 1
+
+    class ButtonsLocator:
+        def all_inner_texts(self):
+            return states[state_index["value"]]
+
+        def nth(self, idx):
+            return ButtonLocator(idx)
+
+    class NavLocator:
+        def locator(self, selector):
+            assert selector == "button"
+            return ButtonsLocator()
+
+    class CalendarLocator:
+        last = None
+
+        def __init__(self):
+            self.last = self
+
+        def wait_for(self, **_kwargs):
+            pass
+
+        def locator(self, selector):
+            assert selector == ".q-date__navigation"
+            return NavLocator()
+
+    class Page:
+        def locator(self, selector):
+            assert selector == ".q-date:visible"
+            return CalendarLocator()
+
+        def wait_for_timeout(self, _ms):
+            if state_index["value"] == 1:
+                # Advance after transition frame settles on the second poll
+                if len(waits) >= 1:
+                    state_index["value"] = 2
+            waits.append(_ms)
+
+    waits = []
+    PlaywrightExtractor._navigate_calendar_to(Page(), date(2026, 11, 30))
+
+    assert clicked_indices == [0]
+    assert state_index["value"] == 2
+
