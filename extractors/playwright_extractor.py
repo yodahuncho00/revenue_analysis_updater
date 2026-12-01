@@ -669,10 +669,17 @@ class PlaywrightExtractor(BaseExtractor):
         calendar_widget = page.locator(".q-date:visible").last
         calendar_widget.wait_for(state="visible", timeout=5000)
         day_cells = calendar_widget.locator(".q-date__calendar-item")
+        aria_label = (
+            f"{target_date.day} {calendar.month_name[target_date.month]} {target_date.year}"
+        )
+        labeled_button = calendar_widget.locator(f'button[aria-label="{aria_label}"]')
 
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         matching_indices: list[int] = []
         while True:
+            if labeled_button.count() == 1:
+                labeled_button.first.click()
+                return
             matching_indices = day_cells.evaluate_all(
                 "(cells, day) => cells.map((cell, index) => ({cell, index}))"
                 ".filter(({cell}) => {"
